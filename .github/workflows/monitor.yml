@@ -1,0 +1,90 @@
+name: Water tank monitor
+
+# Checks ThingSpeak and sends Telegram alerts without the dashboard or your computer.
+on:
+  schedule:
+    - cron: "3-58/5 * * * *" # every 5 minutes, the shortest interval GitHub allows
+  workflow_dispatch:
+    inputs:
+      test_message:
+        description: Send a Telegram test message only
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # needed to save the alert state on the monitor-state branch
+
+concurrency: # never two runs at once: they could send the same alert twice
+  group: water-tank-monitor
+  cancel-in-progress: false
+
+env:
+  STATE_BRANCH: monitor-state
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install --quiet -r requirements-monitor.txt
+
+      - name: Send test message
+        if: inputs.test_message
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python monitor.py --test
+
+      # If the state cannot be read, the run stops here instead of starting from an
+      # empty state, which would repeat alerts that were already sent.
+      - name: Restore alert state
+        id: restore
+        if: ${{ !inputs.test_message }}
+        run: |
+          code=0
+          git ls-remote --exit-code --heads origin "$STATE_BRANCH" > /dev/null || code=$?
+          if [ "$code" -eq 0 ]; then
+            git fetch --quiet --depth=1 origin "$STATE_BRANCH"
+            git show FETCH_HEAD:alert_state.json > alert_state.json
+            cp alert_state.json previous_state.json
+          elif [ "$code" -eq 2 ]; then
+            echo "No state branch yet: first run."
+          else
+            exit "$code"
+          fi
+
+      - name: Check readings and send alerts
+        if: ${{ !inputs.test_message }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          THINGSPEAK_CHANNEL_ID: ${{ secrets.THINGSPEAK_CHANNEL_ID }}
+          THINGSPEAK_READ_API_KEY: ${{ secrets.THINGSPEAK_READ_API_KEY }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+          STALE_AFTER_SECONDS: ${{ vars.STALE_AFTER_SECONDS }}
+        run: python monitor.py --state alert_state.json
+
+      # Runs even if a message failed, so that sent and pending messages are remembered.
+      # The branch always holds a single commit, so the history does not grow.
+      - name: Save alert state
+        if: ${{ always() && steps.restore.outcome == 'success' }}
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          [ -f alert_state.json ] || exit 0
+          if cmp -s alert_state.json previous_state.json; then exit 0; fi
+          blob=$(git hash-object -w alert_state.json)
+          tree=$(printf '100644 blob %s\talert_state.json\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" -m "Update alert state")
+          for attempt in 1 2 3; do
+            git push --quiet --force origin "$commit:refs/heads/$STATE_BRANCH" && exit 0
+            sleep 5
+          done
+          exit 1
