@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "active": {
+    "high_level": false,
+    "low_level": true,
+    "possible_leak": false,
+    "connection_lost": true
+  },
+  "last_data_at": "2026-12-23T15:21:18+00:00",
+  "outbox": []
+}
